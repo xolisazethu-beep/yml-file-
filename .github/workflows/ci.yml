@@ -1,0 +1,120 @@
+name: CI
+
+# ──────────────────────────────────────────────────────────────────────────
+# When does this run?
+#   - On every push to main
+#   - On every pull request that targets main
+#   - Manually, from the Actions tab (workflow_dispatch)
+# ──────────────────────────────────────────────────────────────────────────
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    name: Build, test & smoke-test the API
+    runs-on: ubuntu-latest
+
+    # ────────────────────────────────────────────────────────────────────
+    # Service container: a real PostgreSQL instance, available on
+    # localhost:5432 for the whole job. The smoke test boots the API
+    # against this database so migrations + seeding run for real.
+    # ────────────────────────────────────────────────────────────────────
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ConferenceBookings
+        ports:
+          - 5432:5432
+        # Wait until Postgres is actually accepting connections before the
+        # job steps start using it.
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      # The app reads configuration from appsettings + environment variables.
+      # In CI we are running as the Production environment, so we supply the
+      # secrets the app needs via env vars (double-underscore maps to the
+      # nested config key, e.g. ConnectionStrings:DefaultConnection).
+      ConnectionStrings__DefaultConnection: "Host=localhost;Port=5432;Database=ConferenceBookings;Username=postgres;Password=postgres"
+      Jwt__SecretKey: "ci-super-secret-key-that-is-long-enough-for-hs256-signing-123456"
+      DOTNET_NOLOGO: "true"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+    steps:
+      # 1. Pull the repository onto the runner.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install the .NET 10 SDK so we can restore/build/run.
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      # 3. Restore NuGet packages.
+      - name: Restore dependencies
+        run: dotnet restore
+
+      # 4. Compile in Release. Fails the build on any compiler error.
+      - name: Build
+        run: dotnet build --configuration Release --no-restore
+
+      # 5. Run automated tests IF a test project exists. None exist today,
+      #    so this step is a friendly no-op — but the moment you add a
+      #    *Tests project, it starts running it with no workflow changes.
+      - name: Run tests (if any test projects exist)
+        run: |
+          if find . -name '*Tests.csproj' -o -name '*Test.csproj' | grep -q .; then
+            echo "Test project(s) found — running tests."
+            dotnet test --configuration Release --no-build --verbosity normal
+          else
+            echo "No test projects found — skipping (add one named *Tests.csproj to enable)."
+          fi
+
+      # 6. Smoke test: actually boot the API against the Postgres service.
+      #    This proves the app starts, applies all EF migrations, and serves
+      #    HTTP. We poll the OpenAPI document until it responds, then stop.
+      - name: Smoke test (boot API + apply migrations)
+        env:
+          ASPNETCORE_URLS: "http://localhost:5000"
+          ASPNETCORE_ENVIRONMENT: "Production"
+        run: |
+          set -euo pipefail
+          dotnet run --project API --configuration Release --no-build &
+          APP_PID=$!
+
+          echo "Waiting for the API to come up..."
+          UP=0
+          for i in $(seq 1 30); do
+            # Exit early if the process died (e.g. startup/migration failure).
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "::error::API process exited during startup."
+              wait "$APP_PID" || true
+              exit 1
+            fi
+            if curl -fsS http://localhost:5000/openapi/v1.json > /dev/null 2>&1; then
+              UP=1
+              echo "API is up and serving the OpenAPI document."
+              break
+            fi
+            sleep 2
+          done
+
+          # Always try to stop the app cleanly.
+          kill "$APP_PID" 2>/dev/null || true
+          wait "$APP_PID" 2>/dev/null || true
+
+          if [ "$UP" -ne 1 ]; then
+            echo "::error::API did not respond within the timeout."
+            exit 1
+          fi
